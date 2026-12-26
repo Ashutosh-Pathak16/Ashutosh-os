@@ -37,7 +37,7 @@ app.innerHTML = `
     <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #30363d;background:#161b22;">
       <button id="btn-reset" type="button">Reset FS</button>
       <button id="btn-export" type="button">Export Snapshot</button>
-      <button id="btn-import" type="button">Import Snapshot</button>
+      <button id="btn-import" type="button">Import Snapshot</button>`r`n      <button id="btn-paste" type="button">Paste</button>
       <input id="file-import" type="file" accept="application/json" style="display:none;" />
       <span style="color:#8b949e;">|</span>
       <button class="quick-cmd" data-cmd="help" type="button">help</button>
@@ -267,4 +267,47 @@ terminalEl.addEventListener("drop", async (e) => {
   }
 });
 
+async function pasteIntoTerminal(): Promise<void> {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (!text) return;
+    const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const lines = normalized.split("\n");
+    if (lines.length === 1) {
+      lineBuffer += lines[0];
+      term.write(lines[0]);
+      return;
+    }
+    for (let i = 0; i < lines.length; i += 1) {
+      const part = lines[i];
+      if (part) {
+        lineBuffer += part;
+        term.write(part);
+      }
+      if (i < lines.length - 1) {
+        const cmd = lineBuffer;
+        lineBuffer = "";
+        term.write("\r\n");
+        worker.postMessage({ type: "exec", cmd });
+      }
+    }
+  } catch {
+    term.write(`\r\n[paste] clipboard blocked; use Ctrl+V / Cmd+V or right-click\r\n${promptText()}`);
+  }
+}
+
+const btnPaste = document.querySelector<HTMLButtonElement>("#btn-paste");
+btnPaste?.addEventListener("click", () => {
+  void pasteIntoTerminal();
+});
+
+term.attachCustomKeyEventHandler((ev) => {
+  if (ev.type === "keydown" && (ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "v") {
+    void pasteIntoTerminal();
+    return false;
+  }
+  return true;
+});
+
 worker.postMessage({ type: "init", wasmUrl: WASM_URL });
+
