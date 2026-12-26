@@ -30,6 +30,8 @@ export type WorkerResponse =
   | { type: "snapshot-imported"; snapshot: OsSnapshot }
   | { type: "snapshot-cleared"; snapshot: OsSnapshot };
 
+type SnapshotWithEnv = OsSnapshot & { env?: Record<string, string> };
+
 interface KernelExports {
   memory: WebAssembly.Memory;
   os_init: () => number;
@@ -40,6 +42,14 @@ interface KernelExports {
   os_out_len: () => number;
 }
 
+const DEFAULT_ENV: Record<string, string> = {
+  USER: "ashutosh",
+  HOME: "/",
+  PWD: "/",
+  PATH: "/bin",
+  OS: "AshutoshOS",
+};
+
 let exportsObj: KernelExports | null = null;
 let currentWasmUrl = "./ashutosh_kernel.wasm";
 let history: string[] = [];
@@ -48,6 +58,15 @@ let dirs: Set<string> = new Set(["/"]);
 let cwd = "/";
 let arenaOffset = 0;
 let lastExitCode = 0;
+let envVars: Record<string, string> = { ...DEFAULT_ENV };
+
+function isValidEnvName(name: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+}
+
+function syncPwdEnv(): void {
+  envVars.PWD = cwd;
+}
 
 function resolvePath(input: string): string {
   const base = input.startsWith("/") ? "/" : cwd;
@@ -78,6 +97,30 @@ function ensureParentDirs(path: string): void {
   }
 }
 
+function expandDollarAt(source: string, startIndex: number): { value: string; nextIndex: number } {
+  const rest = source.slice(startIndex + 1);
+  if (rest.startsWith("?")) {
+    return { value: String(lastExitCode), nextIndex: startIndex + 2 };
+  }
+  if (rest.startsWith("{")) {
+    const closeIdx = rest.indexOf("}");
+    if (closeIdx === -1) {
+      return { value: "$", nextIndex: startIndex + 1 };
+    }
+    const name = rest.slice(1, closeIdx);
+    if (!isValidEnvName(name)) {
+      return { value: "", nextIndex: startIndex + closeIdx + 2 };
+    }
+    return { value: envVars[name] ?? "", nextIndex: startIndex + closeIdx + 2 };
+  }
+  const match = rest.match(/^[A-Za-z_][A-Za-z0-9_]*/);
+  if (!match) {
+    return { value: "$", nextIndex: startIndex + 1 };
+  }
+  const name = match[0];
+  return { value: envVars[name] ?? "", nextIndex: startIndex + 1 + name.length };
+}
+
 function parseArgv(input: string): { argv: string[]; error?: string } {
   const argv: string[] = [];
   let cur = "";
@@ -96,12 +139,27 @@ function parseArgv(input: string): { argv: string[]; error?: string } {
       continue;
     }
     if (quote) {
-      if (ch === quote) quote = null;
-      else cur += ch;
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      if (quote === '"' && ch === "$") {
+        const exp = expandDollarAt(input, i);
+        cur += exp.value;
+        i = exp.nextIndex - 1;
+        continue;
+      }
+      cur += ch;
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      continue;
+    }
+    if (ch === "$") {
+      const exp = expandDollarAt(input, i);
+      cur += exp.value;
+      i = exp.nextIndex - 1;
       continue;
     }
     if (/\s/.test(ch)) {
@@ -183,8 +241,15 @@ function parseRedirection(argv: string[]): {
   return { argv };
 }
 
-function makeSnapshot(): OsSnapshot {
-  return attachChecksum({
+function formatEnvLines(): string {
+  const keys = Object.keys(envVars).sort((a, b) => a.localeCompare(b));
+  if (keys.length === 0) return "";
+  return `${keys.map((k) => `${k}=${envVars[k]}`).join("\n")}\n`;
+}
+
+function makeSnapshot(): SnapshotWithEnv {
+  syncPwdEnv();
+  const base = attachChecksum({
     version: 1,
     savedAt: new Date().toISOString(),
     arenaOffset,
@@ -193,6 +258,7 @@ function makeSnapshot(): OsSnapshot {
     cwd,
     dirs: Array.from(dirs).sort(),
   });
+  return { ...base, env: { ...envVars } };
 }
 
 function readKernelOutput(): string {
@@ -236,16 +302,58 @@ function execSingleStage(rawStage: string, stdin: string | null): { output: stri
 
   let res: { output: string; code: number } | null = null;
 
-  if (cmd === "echo" && argv.length === 2 && argv[1] === "$?") {
-    res = { output: `${lastExitCode}\n`, code: 0 };
-  } else if (cmd === "echo") {
+  if (cmd === "echo") {
     res = { output: `${argv.slice(1).join(" ")}\n`, code: 0 };
+  } else if (cmd === "env") {
+    res = { output: formatEnvLines(), code: 0 };
+  } else if (cmd === "export") {
+    if (argv.length === 1) {
+      res = { output: formatEnvLines(), code: 0 };
+    } else {
+      res = { output: "", code: 0 };
+      for (const spec of argv.slice(1)) {
+        const eqIdx = spec.indexOf("=");
+        if (eqIdx === -1) {
+          if (!isValidEnvName(spec)) {
+            res = { output: `export: '${spec}': not a valid identifier\n`, code: 1 };
+            break;
+          }
+          if (!(spec in envVars)) envVars[spec] = "";
+        } else {
+          const name = spec.slice(0, eqIdx);
+          const value = spec.slice(eqIdx + 1);
+          if (!isValidEnvName(name)) {
+            res = { output: `export: '${name}': not a valid identifier\n`, code: 1 };
+            break;
+          }
+          envVars[name] = value;
+          if (name === "PWD") {
+            const target = resolvePath(value);
+            if (dirs.has(target)) cwd = target;
+          }
+        }
+      }
+    }
+  } else if (cmd === "unset") {
+    if (argv.length < 2) {
+      res = { output: "usage: unset <VAR> [VAR...]\n", code: 2 };
+    } else {
+      res = { output: "", code: 0 };
+      for (const name of argv.slice(1)) {
+        if (!isValidEnvName(name)) {
+          res = { output: `unset: '${name}': not a valid identifier\n`, code: 1 };
+          break;
+        }
+        delete envVars[name];
+      }
+    }
   } else if (cmd === "pwd") {
+    syncPwdEnv();
     res = { output: `${cwd}\n`, code: 0 };
   } else if (cmd === "cd") {
-    const target = resolvePath(argv[1] ?? "/");
+    const target = resolvePath(argv[1] ?? envVars.HOME ?? "/");
     res = dirs.has(target)
-      ? ((cwd = target), { output: "", code: 0 })
+      ? ((cwd = target), syncPwdEnv(), { output: "", code: 0 })
       : { output: `cd: ${target}: No such directory\n`, code: 1 };
   } else if (cmd === "mkdir") {
     const recursive = argv.includes("-p");
@@ -357,7 +465,10 @@ function execSingleStage(rawStage: string, stdin: string | null): { output: stri
           else {
             for (const f of Object.keys(files)) if (f.startsWith(prefix)) delete files[f];
             for (const d of Array.from(dirs)) if (d === target || d.startsWith(prefix)) dirs.delete(d);
-            if (cwd === target || cwd.startsWith(prefix)) cwd = "/";
+            if (cwd === target || cwd.startsWith(prefix)) {
+              cwd = "/";
+              syncPwdEnv();
+            }
             res = { output: `removed ${target}\n`, code: 0 };
           }
         }
@@ -372,7 +483,9 @@ function execSingleStage(rawStage: string, stdin: string | null): { output: stri
       let dst = resolvePath(argv[2]);
       if (!(src in files)) res = { output: `cp: ${src}: No such file\n`, code: 1 };
       else {
-        if (dirs.has(dst)) dst = dst === "/" ? `/${src.slice(src.lastIndexOf("/") + 1)}` : `${dst}/${src.slice(src.lastIndexOf("/") + 1)}`;
+        if (dirs.has(dst)) {
+          dst = dst === "/" ? `/${src.slice(src.lastIndexOf("/") + 1)}` : `${dst}/${src.slice(src.lastIndexOf("/") + 1)}`;
+        }
         if (!dirs.has(parentDir(dst))) res = { output: `cp: ${dst}: No such parent directory\n`, code: 1 };
         else {
           files[dst] = files[src];
@@ -386,7 +499,9 @@ function execSingleStage(rawStage: string, stdin: string | null): { output: stri
       const src = resolvePath(argv[1]);
       let dst = resolvePath(argv[2]);
       if (src in files) {
-        if (dirs.has(dst)) dst = dst === "/" ? `/${src.slice(src.lastIndexOf("/") + 1)}` : `${dst}/${src.slice(src.lastIndexOf("/") + 1)}`;
+        if (dirs.has(dst)) {
+          dst = dst === "/" ? `/${src.slice(src.lastIndexOf("/") + 1)}` : `${dst}/${src.slice(src.lastIndexOf("/") + 1)}`;
+        }
         if (!dirs.has(parentDir(dst))) res = { output: `mv: ${dst}: No such parent directory\n`, code: 1 };
         else {
           files[dst] = files[src];
@@ -396,7 +511,9 @@ function execSingleStage(rawStage: string, stdin: string | null): { output: stri
       } else if (dirs.has(src)) {
         if (src === "/") res = { output: "mv: /: cannot move root\n", code: 1 };
         else {
-          if (dirs.has(dst)) dst = dst === "/" ? `/${src.slice(src.lastIndexOf("/") + 1)}` : `${dst}/${src.slice(src.lastIndexOf("/") + 1)}`;
+          if (dirs.has(dst)) {
+            dst = dst === "/" ? `/${src.slice(src.lastIndexOf("/") + 1)}` : `${dst}/${src.slice(src.lastIndexOf("/") + 1)}`;
+          }
           const prefix = `${src}/`;
           const dstPrefix = `${dst}/`;
           dirs.delete(src);
@@ -415,6 +532,7 @@ function execSingleStage(rawStage: string, stdin: string | null): { output: stri
           }
           if (cwd === src) cwd = dst;
           else if (cwd.startsWith(prefix)) cwd = dstPrefix + cwd.slice(prefix.length);
+          syncPwdEnv();
           res = { output: "", code: 0 };
         }
       } else {
@@ -485,12 +603,13 @@ function execSingleStage(rawStage: string, stdin: string | null): { output: stri
         `${kernelRes.output.trimEnd()}\n` +
         `vfs:     pwd, cd, mkdir [-p], touch, ls [-l], cat, write, cp, mv, rm [-r]\n` +
         `text:    grep <pat> [file], wc [-l] [file], head/tail [-n N] [file]\n` +
-        `shell:   history, clear, echo $?, pipes (|), redirect (>, >>)\n`,
+        `env:     env, export [K[=V]], unset <K>, $VAR, \${VAR}, $?\n` +
+        `shell:   history, clear, pipes (|), redirect (>, >>)\n`,
       code: 0,
     };
   } else if (cmd === "sysinfo") {
     const kernelRes = execInKernel("sysinfo");
-    const vfsSummary = `vfs_files=${Object.keys(files).length} vfs_dirs=${dirs.size} cwd=${cwd}`;
+    const vfsSummary = `vfs_files=${Object.keys(files).length} vfs_dirs=${dirs.size} cwd=${cwd} env_vars=${Object.keys(envVars).length}`;
     res = {
       output: formatTableBlock("kernel:sysinfo", `${kernelRes.output.trimEnd()}\n${vfsSummary}`),
       code: kernelRes.code,
@@ -530,12 +649,14 @@ function execLine(trimmed: string): { output: string; code: number } {
   return last;
 }
 
-function applySnapshotState(snap: OsSnapshot): void {
+function applySnapshotState(snap: SnapshotWithEnv): void {
   history = [...snap.history];
   files = { ...snap.files };
   cwd = snap.cwd && snap.cwd.startsWith("/") ? snap.cwd : "/";
   dirs = new Set<string>(["/", ...(snap.dirs ?? [])]);
   arenaOffset = snap.arenaOffset;
+  envVars = { ...DEFAULT_ENV, ...(snap.env ?? {}) };
+  syncPwdEnv();
 }
 
 async function initKernel(wasmUrl: string, restoreSaved = true): Promise<{ output: string; warning?: string }> {
@@ -563,6 +684,7 @@ async function initKernel(wasmUrl: string, restoreSaved = true): Promise<{ outpu
       dirs = new Set(["/"]);
       cwd = "/";
       arenaOffset = 0;
+      envVars = { ...DEFAULT_ENV };
       bootLog += `[WARN] ${warning}\n`;
     }
   } else {
@@ -571,6 +693,7 @@ async function initKernel(wasmUrl: string, restoreSaved = true): Promise<{ outpu
     dirs = new Set(["/"]);
     cwd = "/";
     arenaOffset = 0;
+    envVars = { ...DEFAULT_ENV };
   }
   return { output: bootLog, warning };
 }
