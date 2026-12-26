@@ -12,6 +12,7 @@ const COMMANDS = [
   "dmesg",
   "sysinfo",
   "echo",
+  "echo $?",
   "ps",
   "spawn",
   "kill",
@@ -70,20 +71,28 @@ let historyIdx = -1;
 let knownPaths: string[] = [];
 let cwd = "/";
 let cmdCount = 0;
+let lastExitCode = 0;
 
 function promptText(): string {
   return `[ashutosh@os:${cwd}:${cmdCount}]$ `;
 }
 
-function updateStatus(snap: OsSnapshot, label?: string): void {
+function renderStatus(label?: string): void {
+  const filesCount = knownPaths.filter((p) => p !== "/").length;
+  const codeColor = lastExitCode === 0 ? "#3fb950" : "#f85149";
+  statusPill.innerHTML =
+    `${label ? `${label} · ` : ""}cwd ${cwd} · files ${filesCount} · cmds ${cmdCount} · ` +
+    `<span style="color:${codeColor};font-weight:600;">exit ${lastExitCode}</span>`;
+}
+
+function updateStatus(snap: OsSnapshot, exitCode = lastExitCode, label?: string): void {
   history = [...snap.history];
   historyIdx = history.length;
   cwd = snap.cwd ?? "/";
   knownPaths = Array.from(new Set([...(snap.dirs ?? ["/"]), ...Object.keys(snap.files)])).sort();
   cmdCount = history.length;
-  const filesCount = Object.keys(snap.files).length;
-  const time = new Date(snap.savedAt).toLocaleTimeString();
-  statusPill.textContent = `${label ? `${label} · ` : ""}cwd ${cwd} · files ${filesCount} · cmds ${cmdCount} · ${time}`;
+  lastExitCode = exitCode;
+  renderStatus(label);
 }
 
 function replaceLine(next: string): void {
@@ -119,7 +128,7 @@ async function importSnapshotFile(file: File): Promise<void> {
 worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
   const msg = event.data;
   if (msg.type === "ready") {
-    updateStatus(msg.snapshot, "ready");
+    updateStatus(msg.snapshot, msg.lastExitCode, "ready");
     term.clear();
     if (msg.warning) term.write(`[WARN] ${msg.warning}\r\n`);
     term.write(msg.output);
@@ -127,7 +136,7 @@ worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
     return;
   }
   if (msg.type === "output") {
-    updateStatus(msg.snapshot);
+    updateStatus(msg.snapshot, msg.lastExitCode);
     if (msg.clearScreen) {
       term.clear();
       term.write(promptText());
@@ -138,20 +147,24 @@ worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
     return;
   }
   if (msg.type === "snapshot-exported") {
-    updateStatus(msg.snapshot, "exported");
+    renderStatus("exported");
     downloadSnapshot(msg.snapshot);
     term.write(`\r\n[idb] exported snapshot (${msg.snapshot.history.length} cmds)\r\n${promptText()}`);
     return;
   }
   if (msg.type === "snapshot-imported") {
-    updateStatus(msg.snapshot, "imported");
+    renderStatus("imported");
     return;
   }
   if (msg.type === "snapshot-cleared") {
-    updateStatus(msg.snapshot, "cleared");
+    renderStatus("cleared");
     return;
   }
   if (msg.type === "error") {
+    if (typeof msg.lastExitCode === "number") {
+      lastExitCode = msg.lastExitCode;
+      renderStatus("error");
+    }
     term.write(`\r\n[error] ${msg.message}\r\n${promptText()}`);
   }
 };

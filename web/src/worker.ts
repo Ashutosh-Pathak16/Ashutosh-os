@@ -16,9 +16,16 @@ export type WorkerRequest =
   | { type: "clear-snapshot" };
 
 export type WorkerResponse =
-  | { type: "ready"; output: string; snapshot: OsSnapshot; warning?: string }
-  | { type: "output"; output: string; code: number; snapshot: OsSnapshot; clearScreen?: boolean }
-  | { type: "error"; message: string }
+  | { type: "ready"; output: string; snapshot: OsSnapshot; lastExitCode: number; warning?: string }
+  | {
+      type: "output";
+      output: string;
+      code: number;
+      lastExitCode: number;
+      snapshot: OsSnapshot;
+      clearScreen?: boolean;
+    }
+  | { type: "error"; message: string; lastExitCode?: number }
   | { type: "snapshot-exported"; snapshot: OsSnapshot }
   | { type: "snapshot-imported"; snapshot: OsSnapshot }
   | { type: "snapshot-cleared"; snapshot: OsSnapshot };
@@ -40,6 +47,7 @@ let files: Record<string, string> = {};
 let dirs: Set<string> = new Set(["/"]);
 let cwd = "/";
 let arenaOffset = 0;
+let lastExitCode = 0;
 
 function resolvePath(input: string): string {
   const base = input.startsWith("/") ? "/" : cwd;
@@ -168,6 +176,10 @@ function formatTableBlock(label: string, body: string): string {
 
 function execVfsCommand(argv: string[], rawTrimmed: string): { output: string; code: number } | null {
   const cmd = argv[0];
+
+  if (cmd === "echo" && argv.length === 2 && argv[1] === "$?") {
+    return { output: `${lastExitCode}\n`, code: 0 };
+  }
 
   if (cmd === "pwd") {
     return { output: `${cwd}\n`, code: 0 };
@@ -384,7 +396,7 @@ function execVfsCommand(argv: string[], rawTrimmed: string): { output: string; c
         `${kernelRes.output.trimEnd()}\n` +
         `vfs:     pwd, cd <dir>, mkdir [-p] <dir>, touch <file>, ls [-l] [path]\n` +
         `         cat <file>, write <file> <text>, cp <src> <dst>, mv <src> <dst>, rm [-r] <path>\n` +
-        `shell:   history, clear (quotes supported, Up/Down history, Tab autocomplete)\n`,
+        `shell:   history, clear, echo $? (quotes supported, Up/Down history, Tab autocomplete)\n`,
       code: 0,
     };
   }
@@ -430,6 +442,7 @@ async function initKernel(wasmUrl: string, restoreSaved = true): Promise<{ outpu
   exportsObj.os_init();
   let bootLog = readKernelOutput();
   let warning: string | undefined;
+  lastExitCode = 0;
 
   if (restoreSaved) {
     const loaded = await loadSnapshot();
@@ -462,7 +475,13 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     if (msg.type === "init") {
       const { output, warning } = await initKernel(msg.wasmUrl, true);
       const snap = makeSnapshot();
-      self.postMessage({ type: "ready", output, snapshot: snap, warning } satisfies WorkerResponse);
+      self.postMessage({
+        type: "ready",
+        output,
+        snapshot: snap,
+        lastExitCode,
+        warning,
+      } satisfies WorkerResponse);
       return;
     }
 
@@ -472,7 +491,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       let result: { output: string; code: number };
 
       if (!trimmed) {
-        result = { output: "", code: 0 };
+        result = { output: "", code: lastExitCode };
       } else if (trimmed === "clear") {
         clearScreen = true;
         result = { output: "", code: 0 };
@@ -496,6 +515,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         }
       }
 
+      if (trimmed) {
+        lastExitCode = result.code;
+      }
+
       const shouldSave = trimmed && trimmed !== "clear" && !trimmed.startsWith("history") && trimmed !== "help";
       const snap = shouldSave ? await saveSnapshot(makeSnapshot()) : makeSnapshot();
 
@@ -503,6 +526,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         type: "output",
         output: result.output,
         code: result.code,
+        lastExitCode,
         snapshot: snap,
         clearScreen,
       } satisfies WorkerResponse);
@@ -513,7 +537,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       await clearSnapshot();
       const { output } = await initKernel(currentWasmUrl, false);
       const snap = makeSnapshot();
-      self.postMessage({ type: "ready", output, snapshot: snap } satisfies WorkerResponse);
+      self.postMessage({ type: "ready", output, snapshot: snap, lastExitCode } satisfies WorkerResponse);
       return;
     }
 
@@ -535,6 +559,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         type: "ready",
         output: `${output}[OK] imported verified snapshot (${Object.keys(files).length} files, cwd=${cwd})\n`,
         snapshot: saved,
+        lastExitCode,
       } satisfies WorkerResponse);
       self.postMessage({ type: "snapshot-imported", snapshot: saved } satisfies WorkerResponse);
       return;
@@ -544,11 +569,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       await clearSnapshot();
       const { output } = await initKernel(currentWasmUrl, false);
       const fresh = makeSnapshot();
-      self.postMessage({ type: "ready", output, snapshot: fresh } satisfies WorkerResponse);
+      self.postMessage({ type: "ready", output, snapshot: fresh, lastExitCode } satisfies WorkerResponse);
       self.postMessage({ type: "snapshot-cleared", snapshot: fresh } satisfies WorkerResponse);
     }
   } catch (err) {
+    lastExitCode = 1;
     const message = err instanceof Error ? err.message : String(err);
-    self.postMessage({ type: "error", message } satisfies WorkerResponse);
+    self.postMessage({ type: "error", message, lastExitCode } satisfies WorkerResponse);
   }
 };
