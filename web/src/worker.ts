@@ -1,15 +1,22 @@
-﻿import { clearSnapshot, loadSnapshot, saveSnapshot, type OsSnapshot } from "./idb";
+﻿import {
+  attachChecksum,
+  clearSnapshot,
+  loadSnapshot,
+  saveSnapshot,
+  verifySnapshot,
+  type OsSnapshot,
+} from "./idb";
 
 export type WorkerRequest =
   | { type: "init"; wasmUrl: string }
   | { type: "exec"; cmd: string }
   | { type: "reset" }
   | { type: "export-snapshot" }
-  | { type: "import-snapshot"; snapshot: OsSnapshot }
+  | { type: "import-snapshot"; snapshot: unknown }
   | { type: "clear-snapshot" };
 
 export type WorkerResponse =
-  | { type: "ready"; output: string; snapshot: OsSnapshot }
+  | { type: "ready"; output: string; snapshot: OsSnapshot; warning?: string }
   | { type: "output"; output: string; code: number; snapshot: OsSnapshot; clearScreen?: boolean }
   | { type: "error"; message: string }
   | { type: "snapshot-exported"; snapshot: OsSnapshot }
@@ -33,13 +40,13 @@ let files: Record<string, string> = {};
 let arenaOffset = 0;
 
 function makeSnapshot(): OsSnapshot {
-  return {
+  return attachChecksum({
     version: 1,
     savedAt: new Date().toISOString(),
     arenaOffset,
     history: [...history],
     files: { ...files },
-  };
+  });
 }
 
 function readKernelOutput(): string {
@@ -74,9 +81,7 @@ function execInKernel(cmd: string): { output: string; code: number } {
 function execVfsCommand(trimmed: string): { output: string; code: number } | null {
   if (trimmed === "ls" || trimmed === "ls -l") {
     const names = Object.keys(files).sort();
-    if (names.length === 0) {
-      return { output: "(empty)\n", code: 0 };
-    }
+    if (names.length === 0) return { output: "(empty)\n", code: 0 };
     if (trimmed === "ls -l") {
       const lines = names.map((n) => `${String(files[n].length).padStart(6, " ")}  ${n}`);
       return { output: `${lines.join("\n")}\n`, code: 0 };
@@ -118,7 +123,7 @@ function execVfsCommand(trimmed: string): { output: string; code: number } | nul
   return null;
 }
 
-async function initKernel(wasmUrl: string, restoreSaved = true): Promise<string> {
+async function initKernel(wasmUrl: string, restoreSaved = true): Promise<{ output: string; warning?: string }> {
   currentWasmUrl = wasmUrl;
   const response = await fetch(wasmUrl);
   if (!response.ok) {
@@ -130,14 +135,21 @@ async function initKernel(wasmUrl: string, restoreSaved = true): Promise<string>
 
   exportsObj.os_init();
   let bootLog = readKernelOutput();
+  let warning: string | undefined;
 
   if (restoreSaved) {
-    const saved = await loadSnapshot();
-    if (saved && saved.version === 1) {
-      history = Array.isArray(saved.history) ? [...saved.history] : [];
-      files = saved.files && typeof saved.files === "object" ? { ...saved.files } : {};
-      arenaOffset = typeof saved.arenaOffset === "number" ? saved.arenaOffset : 0;
-      bootLog += `[OK] restored snapshot (${Object.keys(files).length} files, ${history.length} cmds)\n`;
+    const loaded = await loadSnapshot();
+    warning = loaded.warning;
+    if (loaded.snapshot) {
+      history = [...loaded.snapshot.history];
+      files = { ...loaded.snapshot.files };
+      arenaOffset = loaded.snapshot.arenaOffset;
+      bootLog += `[OK] restored verified snapshot (${Object.keys(files).length} files, ${history.length} cmds)\n`;
+    } else if (warning) {
+      history = [];
+      files = {};
+      arenaOffset = 0;
+      bootLog += `[WARN] ${warning}\n`;
     }
   } else {
     history = [];
@@ -145,16 +157,16 @@ async function initKernel(wasmUrl: string, restoreSaved = true): Promise<string>
     arenaOffset = 0;
   }
 
-  return bootLog;
+  return { output: bootLog, warning };
 }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   try {
     if (msg.type === "init") {
-      const output = await initKernel(msg.wasmUrl, true);
+      const { output, warning } = await initKernel(msg.wasmUrl, true);
       const snap = makeSnapshot();
-      self.postMessage({ type: "ready", output, snapshot: snap } satisfies WorkerResponse);
+      self.postMessage({ type: "ready", output, snapshot: snap, warning } satisfies WorkerResponse);
       return;
     }
 
@@ -192,10 +204,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         }
       }
 
-      const snap = makeSnapshot();
-      if (trimmed && trimmed !== "clear" && trimmed !== "history") {
-        await saveSnapshot(snap);
-      }
+      const snap =
+        trimmed && trimmed !== "clear" && trimmed !== "history"
+          ? await saveSnapshot(makeSnapshot())
+          : makeSnapshot();
+
       self.postMessage({
         type: "output",
         output: result.output,
@@ -208,32 +221,31 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (msg.type === "reset") {
       await clearSnapshot();
-      const output = await initKernel(currentWasmUrl, false);
+      const { output } = await initKernel(currentWasmUrl, false);
       const snap = makeSnapshot();
       self.postMessage({ type: "ready", output, snapshot: snap } satisfies WorkerResponse);
       return;
     }
 
     if (msg.type === "export-snapshot") {
-      const snap = makeSnapshot();
-      await saveSnapshot(snap);
+      const snap = await saveSnapshot(makeSnapshot());
       self.postMessage({ type: "snapshot-exported", snapshot: snap } satisfies WorkerResponse);
       return;
     }
 
     if (msg.type === "import-snapshot") {
-      if (!msg.snapshot || msg.snapshot.version !== 1) {
-        throw new Error("Invalid snapshot format (expected version 1)");
+      const checked = verifySnapshot(msg.snapshot);
+      if (!checked.ok) {
+        throw new Error(`Snapshot rejected (live state unchanged): ${checked.reason}`);
       }
-      const output = await initKernel(currentWasmUrl, false);
-      history = Array.isArray(msg.snapshot.history) ? [...msg.snapshot.history] : [];
-      files = msg.snapshot.files && typeof msg.snapshot.files === "object" ? { ...msg.snapshot.files } : {};
-      arenaOffset = typeof msg.snapshot.arenaOffset === "number" ? msg.snapshot.arenaOffset : 0;
-      const saved = makeSnapshot();
-      await saveSnapshot(saved);
+      const { output } = await initKernel(currentWasmUrl, false);
+      history = [...checked.snapshot.history];
+      files = { ...checked.snapshot.files };
+      arenaOffset = checked.snapshot.arenaOffset;
+      const saved = await saveSnapshot(makeSnapshot());
       self.postMessage({
         type: "ready",
-        output: `${output}[OK] imported snapshot (${Object.keys(files).length} files)\n`,
+        output: `${output}[OK] imported verified snapshot (${Object.keys(files).length} files)\n`,
         snapshot: saved,
       } satisfies WorkerResponse);
       self.postMessage({ type: "snapshot-imported", snapshot: saved } satisfies WorkerResponse);
@@ -242,7 +254,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (msg.type === "clear-snapshot") {
       await clearSnapshot();
-      const output = await initKernel(currentWasmUrl, false);
+      const { output } = await initKernel(currentWasmUrl, false);
       const fresh = makeSnapshot();
       self.postMessage({ type: "ready", output, snapshot: fresh } satisfies WorkerResponse);
       self.postMessage({ type: "snapshot-cleared", snapshot: fresh } satisfies WorkerResponse);
