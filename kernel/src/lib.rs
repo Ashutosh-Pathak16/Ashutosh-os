@@ -1,222 +1,338 @@
 ﻿#![no_std]
 
-use core::alloc::{GlobalAlloc, Layout};
-use core::ptr::addr_of_mut;
 use core::slice;
-use core::str;
 
-const ARENA_SIZE: usize = 64 * 1024;
-const OUT_CAP: usize = 8 * 1024;
-const MAX_ARGS: usize = 16;
-
-struct BumpArena {
-    buf: [u8; ARENA_SIZE],
-    offset: usize,
-}
-
-static mut ARENA: BumpArena = BumpArena {
-    buf: [0; ARENA_SIZE],
-    offset: 0,
-};
-
-struct ArenaAllocator;
-
-unsafe impl GlobalAlloc for ArenaAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let align = layout.align().max(1);
-        let size = layout.size();
-        unsafe {
-            let base = addr_of_mut!(ARENA.buf).cast::<u8>() as usize;
-            let current = base + ARENA.offset;
-            let aligned = (current + align - 1) & !(align - 1);
-            let next_offset = (aligned - base).saturating_add(size);
-            if next_offset > ARENA_SIZE {
-                return core::ptr::null_mut();
-            }
-            ARENA.offset = next_offset;
-            aligned as *mut u8
-        }
-    }
-
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
-}
-
-#[global_allocator]
-static ALLOCATOR: ArenaAllocator = ArenaAllocator;
-
+#[cfg(all(not(test), target_arch = "wasm32"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
+    core::arch::wasm32::unreachable()
 }
 
-static mut OUT_BUF: [u8; OUT_CAP] = [0; OUT_CAP];
-static mut OUT_LEN: usize = 0;
+const ARENA_CAP: usize = 64 * 1024;
+const OUT_CAP: usize = 4 * 1024;
+const MAX_PROCS: usize = 16;
 
-fn out_clear() {
-    unsafe {
-        OUT_LEN = 0;
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProcState {
+    Unused,
+    Running,
+    Ready,
+    Exited,
 }
 
-fn out_write(s: &str) {
-    unsafe {
-        let bytes = s.as_bytes();
-        let avail = OUT_CAP.saturating_sub(OUT_LEN);
-        let n = bytes.len().min(avail);
-        if n > 0 {
-            let dst = addr_of_mut!(OUT_BUF).cast::<u8>().add(OUT_LEN);
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, n);
-            OUT_LEN += n;
+#[derive(Clone, Copy)]
+pub struct PcbEntry {
+    pub pid: u32,
+    pub state: ProcState,
+    pub ticks: u64,
+    pub cmd_len: usize,
+    pub cmd: [u8; 32],
+}
+
+impl PcbEntry {
+    const fn empty() -> Self {
+        Self {
+            pid: 0,
+            state: ProcState::Unused,
+            ticks: 0,
+            cmd_len: 0,
+            cmd: [0; 32],
         }
     }
 }
 
-fn split_args<'a>(input: &'a str, out: &mut [&'a str; MAX_ARGS]) -> Result<usize, &'static str> {
-    let mut count = 0;
-    let mut cur_start: Option<usize> = None;
-    let mut in_quotes = false;
-    let bytes = input.as_bytes();
+struct KernelState {
+    arena: [u8; ARENA_CAP],
+    arena_offset: usize,
+    alloc_count: u64,
+    out_buf: [u8; OUT_CAP],
+    out_len: usize,
+    next_pid: u32,
+    procs: [PcbEntry; MAX_PROCS],
+}
 
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'"' {
-            in_quotes = !in_quotes;
-            if cur_start.is_none() {
-                cur_start = Some(i + 1);
+impl KernelState {
+    const fn new() -> Self {
+        Self {
+            arena: [0; ARENA_CAP],
+            arena_offset: 0,
+            alloc_count: 0,
+            out_buf: [0; OUT_CAP],
+            out_len: 0,
+            next_pid: 1,
+            procs: [PcbEntry::empty(); MAX_PROCS],
+        }
+    }
+
+    fn clear_out(&mut self) {
+        self.out_len = 0;
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.out_len >= OUT_CAP {
+                break;
             }
-            continue;
+            self.out_buf[self.out_len] = b;
+            self.out_len += 1;
         }
-        if b == b' ' && !in_quotes {
-            if let Some(start) = cur_start.take() {
-                let end = if i > start && bytes[i - 1] == b'"' { i - 1 } else { i };
-                if count >= MAX_ARGS {
-                    return Err("too many arguments\n");
+    }
+
+    fn push_str(&mut self, s: &str) {
+        self.push_bytes(s.as_bytes());
+    }
+
+    fn push_u64(&mut self, mut n: u64) {
+        let mut buf = [0u8; 20];
+        let mut i = 0;
+        if n == 0 {
+            self.push_bytes(b"0");
+            return;
+        }
+        while n > 0 && i < buf.len() {
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            i += 1;
+        }
+        while i > 0 {
+            i -= 1;
+            self.push_bytes(&[buf[i]]);
+        }
+    }
+
+    fn spawn_proc(&mut self, cmd: &[u8], state: ProcState) -> Option<u32> {
+        for slot in self.procs.iter_mut() {
+            if slot.state == ProcState::Unused || slot.state == ProcState::Exited {
+                let pid = self.next_pid;
+                self.next_pid += 1;
+                slot.pid = pid;
+                slot.state = state;
+                slot.ticks = 1;
+                let copy_len = cmd.len().min(slot.cmd.len());
+                slot.cmd = [0; 32];
+                slot.cmd[..copy_len].copy_from_slice(&cmd[..copy_len]);
+                slot.cmd_len = copy_len;
+                return Some(pid);
+            }
+        }
+        None
+    }
+
+    fn kill_proc(&mut self, pid: u32) -> bool {
+        for slot in self.procs.iter_mut() {
+            if slot.pid == pid && slot.state != ProcState::Unused && slot.state != ProcState::Exited {
+                slot.state = ProcState::Exited;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn tick_active(&mut self) {
+        for slot in self.procs.iter_mut() {
+            if slot.state == ProcState::Running || slot.state == ProcState::Ready {
+                slot.ticks += 1;
+            }
+        }
+    }
+
+    fn init(&mut self) {
+        self.arena_offset = 0;
+        self.alloc_count = 0;
+        self.next_pid = 1;
+        self.procs = [PcbEntry::empty(); MAX_PROCS];
+        let _ = self.spawn_proc(b"init", ProcState::Running);
+        let _ = self.spawn_proc(b"kworker/vfs", ProcState::Ready);
+
+        self.clear_out();
+        self.push_str("[OK] mm arena (64KiB)\n[OK] pcb table\n[OK] shell abi\n");
+    }
+
+    fn alloc(&mut self, len: usize) -> usize {
+        let align = (8 - (self.arena_offset % 8)) % 8;
+        let start = self.arena_offset.saturating_add(align);
+        let end = start.saturating_add(len);
+        if end > ARENA_CAP {
+            return 0;
+        }
+        self.arena_offset = end;
+        self.alloc_count += 1;
+        self.arena.as_ptr() as usize + start
+    }
+
+    fn exec(&mut self, cmd_bytes: &[u8]) -> i32 {
+        self.clear_out();
+        self.tick_active();
+
+        let cmd = core::str::from_utf8(cmd_bytes).unwrap_or("").trim();
+        if cmd.is_empty() {
+            return 0;
+        }
+        if cmd == "help" {
+            self.push_str("kernel: help, dmesg, sysinfo, ps, spawn <cmd>, kill <pid>, echo <text>\n");
+            return 0;
+        }
+        if cmd == "dmesg" {
+            self.push_str("ashutosh-kernel 0.1.0 (wasm32-unknown-unknown, no_std)\nallocs=");
+            self.push_u64(self.alloc_count);
+            self.push_str(" arena_used=");
+            self.push_u64(self.arena_offset as u64);
+            self.push_str("\n");
+            return 0;
+        }
+        if cmd == "sysinfo" {
+            let mut active = 0u64;
+            for p in self.procs.iter() {
+                if p.state == ProcState::Running || p.state == ProcState::Ready {
+                    active += 1;
                 }
-                out[count] = &input[start..end];
-                count += 1;
             }
-        } else if cur_start.is_none() {
-            cur_start = Some(i);
+            self.push_str("arena_used=");
+            self.push_u64(self.arena_offset as u64);
+            self.push_str("/");
+            self.push_u64(ARENA_CAP as u64);
+            self.push_str("B active_procs=");
+            self.push_u64(active);
+            self.push_str("\n");
+            return 0;
         }
-    }
-
-    if in_quotes {
-        return Err("unterminated quote\n");
-    }
-
-    if let Some(start) = cur_start {
-        let end = if bytes.len() > start && bytes[bytes.len() - 1] == b'"' {
-            bytes.len() - 1
-        } else {
-            bytes.len()
-        };
-        if count >= MAX_ARGS {
-            return Err("too many arguments\n");
+        if cmd == "ps" {
+            self.push_str("PID  STATE    TICKS  CMD\n");
+            let mut i = 0usize;
+            while i < MAX_PROCS {
+                let p = self.procs[i];
+                i += 1;
+                if p.state == ProcState::Unused {
+                    continue;
+                }
+                self.push_u64(p.pid as u64);
+                self.push_str("    ");
+                match p.state {
+                    ProcState::Running => self.push_str("RUNNING  "),
+                    ProcState::Ready => self.push_str("READY    "),
+                    ProcState::Exited => self.push_str("EXITED   "),
+                    ProcState::Unused => {}
+                }
+                self.push_u64(p.ticks);
+                self.push_str("      ");
+                self.push_bytes(&p.cmd[..p.cmd_len]);
+                self.push_str("\n");
+            }
+            return 0;
         }
-        out[count] = &input[start..end];
-        count += 1;
-    }
+        if let Some(rest) = cmd.strip_prefix("spawn ") {
+            let name = rest.trim().as_bytes();
+            if name.is_empty() {
+                self.push_str("usage: spawn <cmd>\n");
+                return 2;
+            }
+            match self.spawn_proc(name, ProcState::Ready) {
+                Some(pid) => {
+                    self.push_str("spawned pid=");
+                    self.push_u64(pid as u64);
+                    self.push_str("\n");
+                    return 0;
+                }
+                None => {
+                    self.push_str("spawn: PCB table full\n");
+                    return 1;
+                }
+            }
+        }
+        if let Some(rest) = cmd.strip_prefix("kill ") {
+            let pid_str = rest.trim();
+            let mut pid: u32 = 0;
+            if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                self.push_str("usage: kill <pid>\n");
+                return 2;
+            }
+            for b in pid_str.bytes() {
+                pid = pid.saturating_mul(10).saturating_add((b - b'0') as u32);
+            }
+            if self.kill_proc(pid) {
+                self.push_str("killed pid=");
+                self.push_u64(pid as u64);
+                self.push_str("\n");
+                return 0;
+            }
+            self.push_str("kill: no such active pid\n");
+            return 1;
+        }
+        if let Some(rest) = cmd.strip_prefix("echo ") {
+            self.push_str(rest);
+            self.push_str("\n");
+            return 0;
+        }
 
-    Ok(count)
+        self.push_str("unknown command: ");
+        self.push_str(cmd);
+        self.push_str("\n");
+        127
+    }
 }
+
+static mut KERNEL: KernelState = KernelState::new();
 
 #[no_mangle]
 pub extern "C" fn os_init() -> i32 {
     unsafe {
-        ARENA.offset = 0;
+        KERNEL.init();
     }
-    out_clear();
-    out_write("[OK] mm\n[OK] vfs\n[OK] pcb\n[OK] shell\n");
     0
 }
 
 #[no_mangle]
-pub extern "C" fn os_alloc(len: usize) -> *mut u8 {
-    let layout = match Layout::from_size_align(len.max(1), 1) {
-        Ok(l) => l,
-        Err(_) => return core::ptr::null_mut(),
-    };
-    unsafe { ALLOCATOR.alloc(layout) }
+pub extern "C" fn os_alloc(len: usize) -> usize {
+    unsafe { KERNEL.alloc(len) }
 }
 
 #[no_mangle]
-pub extern "C" fn os_dealloc(ptr: *mut u8, len: usize) {
-    if ptr.is_null() {
-        return;
-    }
-    if let Ok(layout) = Layout::from_size_align(len.max(1), 1) {
-        unsafe { ALLOCATOR.dealloc(ptr, layout) };
-    }
-}
+pub extern "C" fn os_dealloc(_ptr: usize, _len: usize) {}
 
 #[no_mangle]
-pub extern "C" fn os_exec(cmd_ptr: *const u8, cmd_len: usize) -> i32 {
-    out_clear();
-    if cmd_ptr.is_null() || cmd_len == 0 {
-        return 0;
-    }
-    let raw = unsafe { slice::from_raw_parts(cmd_ptr, cmd_len) };
-    let cmd = match str::from_utf8(raw) {
-        Ok(s) => s.trim(),
-        Err(_) => {
-            out_write("invalid utf-8\n");
-            return 1;
-        }
-    };
-    if cmd.is_empty() {
-        return 0;
-    }
-
-    let mut argv = [""; MAX_ARGS];
-    let argc = match split_args(cmd, &mut argv) {
-        Ok(n) => n,
-        Err(msg) => {
-            out_write(msg);
-            return 2;
-        }
-    };
-
-    if argc == 0 {
-        return 0;
-    }
-
-    match argv[0] {
-        "help" => {
-            out_write("commands: help, dmesg, sysinfo, echo, ps\n");
-            0
-        }
-        "dmesg" | "sysinfo" => {
-            out_write("AshutoshOS v0.1 (wasm32-unknown-unknown, bump arena)\n");
-            0
-        }
-        "echo" => {
-            for (i, arg) in argv[1..argc].iter().enumerate() {
-                if i > 0 {
-                    out_write(" ");
-                }
-                out_write(arg);
-            }
-            out_write("\n");
-            0
-        }
-        "ps" => {
-            out_write("PID  STATE    CMD\n  1  RUNNING  shell\n");
-            0
-        }
-        _ => {
-            out_write("unknown command\n");
-            127
-        }
+pub extern "C" fn os_exec(cmd_ptr: usize, cmd_len: usize) -> i32 {
+    unsafe {
+        let bytes = if cmd_ptr == 0 || cmd_len == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(cmd_ptr as *const u8, cmd_len)
+        };
+        KERNEL.exec(bytes)
     }
 }
 
 #[no_mangle]
-pub extern "C" fn os_out_ptr() -> *const u8 {
-    addr_of_mut!(OUT_BUF).cast::<u8>()
+pub extern "C" fn os_out_ptr() -> usize {
+    unsafe { KERNEL.out_buf.as_ptr() as usize }
 }
 
 #[no_mangle]
 pub extern "C" fn os_out_len() -> usize {
-    unsafe { OUT_LEN }
+    unsafe { KERNEL.out_len }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcb_spawn_and_kill_lifecycle() {
+        let mut k = KernelState::new();
+        k.init();
+        assert_eq!(k.spawn_proc(b"worker", ProcState::Ready), Some(3));
+        assert!(k.kill_proc(3));
+        assert!(!k.kill_proc(3));
+        assert_eq!(k.exec(b"kill abc"), 2);
+        assert_eq!(k.exec(b"bogus"), 127);
+    }
+
+    #[test]
+    fn arena_alloc_respects_capacity() {
+        let mut k = KernelState::new();
+        k.init();
+        let ptr = k.alloc(128);
+        assert_ne!(ptr, 0);
+        assert!(k.arena_offset >= 128);
+        assert_eq!(k.alloc(ARENA_CAP), 0);
+    }
 }

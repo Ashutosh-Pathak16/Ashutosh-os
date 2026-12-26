@@ -13,6 +13,8 @@ const COMMANDS = [
   "sysinfo",
   "echo",
   "ps",
+  "spawn",
+  "kill",
   "pwd",
   "cd",
   "mkdir",
@@ -41,6 +43,8 @@ app.innerHTML = `
       <button class="quick-cmd" data-cmd="pwd" type="button">pwd</button>
       <button class="quick-cmd" data-cmd="ls -l" type="button">ls -l</button>
       <button class="quick-cmd" data-cmd="ps" type="button">ps</button>
+      <button class="quick-cmd" data-cmd="sysinfo" type="button">sysinfo</button>
+      <button class="quick-cmd" data-cmd="spawn worker" type="button">spawn worker</button>
       <span id="status-pill" style="margin-left:auto;font-size:12px;color:#8b949e;">booting...</span>
     </div>
     <div id="terminal" style="flex:1;padding:8px;"></div>

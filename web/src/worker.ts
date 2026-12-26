@@ -159,6 +159,13 @@ function execInKernel(cmd: string): { output: string; code: number } {
   }
 }
 
+function formatTableBlock(label: string, body: string): string {
+  const clean = body.replace(/\r\n/g, "\n").trimEnd();
+  if (!clean) return `[${label}] (empty)\n`;
+  const lines = clean.split("\n").map((line) => `  ${line}`);
+  return `[${label}]\n${lines.join("\n")}\n`;
+}
+
 function execVfsCommand(argv: string[], rawTrimmed: string): { output: string; code: number } | null {
   const cmd = argv[0];
 
@@ -379,6 +386,23 @@ function execVfsCommand(argv: string[], rawTrimmed: string): { output: string; c
         `         cat <file>, write <file> <text>, cp <src> <dst>, mv <src> <dst>, rm [-r] <path>\n` +
         `shell:   history, clear (quotes supported, Up/Down history, Tab autocomplete)\n`,
       code: 0,
+    };
+  }
+
+  if (cmd === "sysinfo") {
+    const kernelRes = execInKernel("sysinfo");
+    const vfsSummary = `vfs_files=${Object.keys(files).length} vfs_dirs=${dirs.size} cwd=${cwd}`;
+    return {
+      output: formatTableBlock("kernel:sysinfo", `${kernelRes.output.trimEnd()}\n${vfsSummary}`),
+      code: kernelRes.code,
+    };
+  }
+
+  if (cmd === "ps") {
+    const kernelRes = execInKernel("ps");
+    return {
+      output: formatTableBlock("kernel:ps", kernelRes.output),
+      code: kernelRes.code,
     };
   }
 
