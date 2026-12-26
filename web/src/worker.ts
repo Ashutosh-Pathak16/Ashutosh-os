@@ -10,7 +10,7 @@ export type WorkerRequest =
 
 export type WorkerResponse =
   | { type: "ready"; output: string; snapshot: OsSnapshot }
-  | { type: "output"; output: string; code: number }
+  | { type: "output"; output: string; code: number; snapshot: OsSnapshot; clearScreen?: boolean }
   | { type: "error"; message: string }
   | { type: "snapshot-exported"; snapshot: OsSnapshot }
   | { type: "snapshot-imported"; snapshot: OsSnapshot }
@@ -72,47 +72,47 @@ function execInKernel(cmd: string): { output: string; code: number } {
 }
 
 function execVfsCommand(trimmed: string): { output: string; code: number } | null {
-  if (trimmed === "ls") {
+  if (trimmed === "ls" || trimmed === "ls -l") {
     const names = Object.keys(files).sort();
     if (names.length === 0) {
       return { output: "(empty)\n", code: 0 };
     }
-    return { output: `${names.join("\n")}\n`, code: 0 };
+    if (trimmed === "ls -l") {
+      const lines = names.map((n) => `${String(files[n].length).padStart(6, " ")}  ${n}`);
+      return { output: `${lines.join("\n")}\n`, code: 0 };
+    }
+    return { output: `${names.join("  ")}\n`, code: 0 };
   }
 
   if (trimmed.startsWith("cat ")) {
     const name = trimmed.slice(4).trim();
-    if (!name) {
-      return { output: "usage: cat <filename>\n", code: 2 };
-    }
-    if (!(name in files)) {
-      return { output: `cat: ${name}: No such file\n`, code: 1 };
-    }
+    if (!name) return { output: "usage: cat <filename>\n", code: 2 };
+    if (!(name in files)) return { output: `cat: ${name}: No such file\n`, code: 1 };
     return { output: `${files[name]}\n`, code: 0 };
   }
 
   if (trimmed.startsWith("write ")) {
     const rest = trimmed.slice(6).trimStart();
     const spaceIdx = rest.indexOf(" ");
-    if (spaceIdx <= 0) {
-      return { output: "usage: write <filename> <text>\n", code: 2 };
-    }
+    if (spaceIdx <= 0) return { output: "usage: write <filename> <text>\n", code: 2 };
     const name = rest.slice(0, spaceIdx).trim();
     const content = rest.slice(spaceIdx + 1);
     files[name] = content;
-    return { output: `wrote ${content.length} bytes to ${name}\n`, code: 0 };
+    return { output: `wrote ${content.length} bytes -> ${name}\n`, code: 0 };
   }
 
   if (trimmed.startsWith("rm ")) {
     const name = trimmed.slice(3).trim();
-    if (!name) {
-      return { output: "usage: rm <filename>\n", code: 2 };
-    }
-    if (!(name in files)) {
-      return { output: `rm: ${name}: No such file\n`, code: 1 };
-    }
+    if (!name) return { output: "usage: rm <filename>\n", code: 2 };
+    if (!(name in files)) return { output: `rm: ${name}: No such file\n`, code: 1 };
     delete files[name];
     return { output: `removed ${name}\n`, code: 0 };
+  }
+
+  if (trimmed === "history") {
+    if (history.length === 0) return { output: "(no history)\n", code: 0 };
+    const lines = history.map((cmd, idx) => `${String(idx + 1).padStart(3, " ")}  ${cmd}`);
+    return { output: `${lines.join("\n")}\n`, code: 0 };
   }
 
   return null;
@@ -134,15 +134,10 @@ async function initKernel(wasmUrl: string, restoreSaved = true): Promise<string>
   if (restoreSaved) {
     const saved = await loadSnapshot();
     if (saved && saved.version === 1) {
-      history = [...saved.history];
-      files = { ...saved.files };
-      arenaOffset = saved.arenaOffset;
-      for (const cmd of history) {
-        if (!execVfsCommand(cmd)) {
-          execInKernel(cmd);
-        }
-      }
-      bootLog += `[OK] restored snapshot (${saved.savedAt}, ${Object.keys(files).length} files)\n`;
+      history = Array.isArray(saved.history) ? [...saved.history] : [];
+      files = saved.files && typeof saved.files === "object" ? { ...saved.files } : {};
+      arenaOffset = typeof saved.arenaOffset === "number" ? saved.arenaOffset : 0;
+      bootLog += `[OK] restored snapshot (${Object.keys(files).length} files, ${history.length} cmds)\n`;
     }
   } else {
     history = [];
@@ -158,28 +153,35 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   try {
     if (msg.type === "init") {
       const output = await initKernel(msg.wasmUrl, true);
-      const res: WorkerResponse = { type: "ready", output, snapshot: makeSnapshot() };
-      self.postMessage(res);
+      const snap = makeSnapshot();
+      self.postMessage({ type: "ready", output, snapshot: snap } satisfies WorkerResponse);
       return;
     }
 
     if (msg.type === "exec") {
       const trimmed = msg.cmd.trim();
+      let clearScreen = false;
       let result: { output: string; code: number };
 
       if (!trimmed) {
         result = { output: "", code: 0 };
+      } else if (trimmed === "clear") {
+        clearScreen = true;
+        result = { output: "", code: 0 };
       } else if (trimmed === "help") {
         const kernelRes = execInKernel(trimmed);
         result = {
-          output: `${kernelRes.output.trimEnd()}\nvfs: ls, cat <file>, write <file> <text>, rm <file>\n`,
+          output:
+            `${kernelRes.output.trimEnd()}\n` +
+            `vfs:     ls, ls -l, cat <file>, write <file> <text>, rm <file>\n` +
+            `shell:   history, clear (Up/Down history, Tab autocomplete)\n`,
           code: 0,
         };
       } else {
         const vfsRes = execVfsCommand(trimmed);
         if (vfsRes) {
           result = vfsRes;
-          if (result.code === 0) {
+          if (result.code === 0 && trimmed !== "history") {
             history.push(trimmed);
             arenaOffset += trimmed.length;
           }
@@ -190,25 +192,32 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         }
       }
 
-      await saveSnapshot(makeSnapshot());
-      const res: WorkerResponse = { type: "output", output: result.output, code: result.code };
-      self.postMessage(res);
+      const snap = makeSnapshot();
+      if (trimmed && trimmed !== "clear" && trimmed !== "history") {
+        await saveSnapshot(snap);
+      }
+      self.postMessage({
+        type: "output",
+        output: result.output,
+        code: result.code,
+        snapshot: snap,
+        clearScreen,
+      } satisfies WorkerResponse);
       return;
     }
 
     if (msg.type === "reset") {
       await clearSnapshot();
       const output = await initKernel(currentWasmUrl, false);
-      const res: WorkerResponse = { type: "ready", output, snapshot: makeSnapshot() };
-      self.postMessage(res);
+      const snap = makeSnapshot();
+      self.postMessage({ type: "ready", output, snapshot: snap } satisfies WorkerResponse);
       return;
     }
 
     if (msg.type === "export-snapshot") {
       const snap = makeSnapshot();
       await saveSnapshot(snap);
-      const res: WorkerResponse = { type: "snapshot-exported", snapshot: snap };
-      self.postMessage(res);
+      self.postMessage({ type: "snapshot-exported", snapshot: snap } satisfies WorkerResponse);
       return;
     }
 
@@ -220,21 +229,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       history = Array.isArray(msg.snapshot.history) ? [...msg.snapshot.history] : [];
       files = msg.snapshot.files && typeof msg.snapshot.files === "object" ? { ...msg.snapshot.files } : {};
       arenaOffset = typeof msg.snapshot.arenaOffset === "number" ? msg.snapshot.arenaOffset : 0;
-      for (const cmd of history) {
-        if (!execVfsCommand(cmd)) {
-          execInKernel(cmd);
-        }
-      }
-      const saved: OsSnapshot = {
-        version: 1,
-        savedAt: new Date().toISOString(),
-        arenaOffset,
-        history: [...history],
-        files: { ...files },
-      };
+      const saved = makeSnapshot();
       await saveSnapshot(saved);
-      self.postMessage({ type: "ready", output: `${output}[OK] imported snapshot\n`, snapshot: saved });
-      self.postMessage({ type: "snapshot-imported", snapshot: saved });
+      self.postMessage({
+        type: "ready",
+        output: `${output}[OK] imported snapshot (${Object.keys(files).length} files)\n`,
+        snapshot: saved,
+      } satisfies WorkerResponse);
+      self.postMessage({ type: "snapshot-imported", snapshot: saved } satisfies WorkerResponse);
       return;
     }
 
@@ -242,12 +244,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       await clearSnapshot();
       const output = await initKernel(currentWasmUrl, false);
       const fresh = makeSnapshot();
-      self.postMessage({ type: "ready", output, snapshot: fresh });
-      self.postMessage({ type: "snapshot-cleared", snapshot: fresh });
+      self.postMessage({ type: "ready", output, snapshot: fresh } satisfies WorkerResponse);
+      self.postMessage({ type: "snapshot-cleared", snapshot: fresh } satisfies WorkerResponse);
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const res: WorkerResponse = { type: "error", message };
-    self.postMessage(res);
+    self.postMessage({ type: "error", message } satisfies WorkerResponse);
   }
 };

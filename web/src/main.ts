@@ -7,14 +7,35 @@ const BASE_URL =
   (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL ?? "/";
 const WASM_URL = `${BASE_URL.endsWith("/") ? BASE_URL : `${BASE_URL}/`}ashutosh_kernel.wasm`;
 
+const COMMANDS = [
+  "help",
+  "dmesg",
+  "sysinfo",
+  "echo",
+  "ps",
+  "ls",
+  "ls -l",
+  "cat",
+  "write",
+  "rm",
+  "history",
+  "clear",
+];
+
 const app = document.querySelector<HTMLDivElement>("#app") ?? document.body;
 app.innerHTML = `
   <div style="display:flex;flex-direction:column;height:100vh;background:#0d1117;color:#e6edf3;font-family:monospace;">
-    <div style="display:flex;gap:8px;padding:8px 12px;border-bottom:1px solid #30363d;background:#161b22;">
+    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #30363d;background:#161b22;">
       <button id="btn-reset" type="button">Reset FS</button>
       <button id="btn-export" type="button">Export Snapshot</button>
       <button id="btn-import" type="button">Import Snapshot</button>
       <input id="file-import" type="file" accept="application/json" style="display:none;" />
+      <span style="color:#8b949e;">|</span>
+      <button class="quick-cmd" data-cmd="help" type="button">help</button>
+      <button class="quick-cmd" data-cmd="ls -l" type="button">ls -l</button>
+      <button class="quick-cmd" data-cmd="ps" type="button">ps</button>
+      <button class="quick-cmd" data-cmd="sysinfo" type="button">sysinfo</button>
+      <span id="status-pill" style="margin-left:auto;font-size:12px;color:#8b949e;">booting...</span>
     </div>
     <div id="terminal" style="flex:1;padding:8px;"></div>
   </div>
@@ -28,15 +49,44 @@ const term = new Terminal({
 });
 
 const terminalEl = document.querySelector<HTMLDivElement>("#terminal")!;
+const statusPill = document.querySelector<HTMLSpanElement>("#status-pill")!;
 term.open(terminalEl);
 
 const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
 
 let lineBuffer = "";
-let promptPrefix = "[ashutosh@os:0]$ ";
+let history: string[] = [];
+let historyIdx = -1;
+let knownFiles: string[] = [];
+let cmdCount = 0;
 
-function writePrompt(): void {
-  term.write(`\r\n${promptPrefix}`);
+function promptText(): string {
+  return `[ashutosh@os:${cmdCount}]$ `;
+}
+
+function updateStatus(snap: OsSnapshot, label?: string): void {
+  history = [...snap.history];
+  historyIdx = history.length;
+  knownFiles = Object.keys(snap.files).sort();
+  cmdCount = history.length;
+  const filesCount = knownFiles.length;
+  const time = new Date(snap.savedAt).toLocaleTimeString();
+  statusPill.textContent = `${label ? `${label} · ` : ""}files: ${filesCount} · cmds: ${cmdCount} · saved ${time}`;
+}
+
+function replaceLine(next: string): void {
+  while (lineBuffer.length > 0) {
+    term.write("\b \b");
+    lineBuffer = lineBuffer.slice(0, -1);
+  }
+  lineBuffer = next;
+  if (next) term.write(next);
+}
+
+function runCommand(cmd: string): void {
+  lineBuffer = "";
+  term.write(`\r\n${promptText()}${cmd}\r\n`);
+  worker.postMessage({ type: "exec", cmd });
 }
 
 function downloadSnapshot(snapshot: OsSnapshot): void {
@@ -49,40 +99,51 @@ function downloadSnapshot(snapshot: OsSnapshot): void {
   URL.revokeObjectURL(url);
 }
 
+async function importSnapshotFile(file: File): Promise<void> {
+  const parsed = JSON.parse(await file.text()) as OsSnapshot;
+  if (!parsed || parsed.version !== 1) {
+    term.write(`\r\n[error] invalid snapshot JSON (version must be 1)\r\n${promptText()}`);
+    return;
+  }
+  worker.postMessage({ type: "import-snapshot", snapshot: parsed });
+}
+
 worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
   const msg = event.data;
   if (msg.type === "ready") {
+    updateStatus(msg.snapshot, "ready");
     term.clear();
     term.write(msg.output);
-    term.write(promptPrefix);
+    term.write(promptText());
     return;
   }
   if (msg.type === "output") {
-    if (msg.output) {
-      term.write(msg.output);
+    updateStatus(msg.snapshot);
+    if (msg.clearScreen) {
+      term.clear();
+      term.write(promptText());
+      return;
     }
-    writePrompt();
+    if (msg.output) term.write(msg.output);
+    term.write(promptText());
     return;
   }
   if (msg.type === "snapshot-exported") {
+    updateStatus(msg.snapshot, "exported");
     downloadSnapshot(msg.snapshot);
-    term.write(`\r\n[idb] exported snapshot (${msg.snapshot.history.length} cmds)`);
-    writePrompt();
+    term.write(`\r\n[idb] exported snapshot (${msg.snapshot.history.length} cmds)\r\n${promptText()}`);
     return;
   }
   if (msg.type === "snapshot-imported") {
-    term.write(`\r\n[idb] snapshot saved to IndexedDB`);
-    writePrompt();
+    updateStatus(msg.snapshot, "imported");
     return;
   }
   if (msg.type === "snapshot-cleared") {
-    term.write(`\r\n[idb] snapshot cleared`);
-    writePrompt();
+    updateStatus(msg.snapshot, "cleared");
     return;
   }
   if (msg.type === "error") {
-    term.write(`\r\n[error] ${msg.message}`);
-    writePrompt();
+    term.write(`\r\n[error] ${msg.message}\r\n${promptText()}`);
   }
 };
 
@@ -101,8 +162,44 @@ term.onData((data) => {
     }
     return;
   }
+  if (data === "\t") {
+    const parts = lineBuffer.split(" ");
+    if (parts.length === 1) {
+      const matches = COMMANDS.filter((c) => c.startsWith(parts[0]));
+      if (matches.length === 1) replaceLine(matches[0]);
+    } else if (parts[0] === "cat" || parts[0] === "rm") {
+      const prefix = parts.slice(1).join(" ");
+      const matches = knownFiles.filter((f) => f.startsWith(prefix));
+      if (matches.length === 1) replaceLine(`${parts[0]} ${matches[0]}`);
+    }
+    return;
+  }
+  if (data === "\u001b[A") {
+    if (history.length > 0 && historyIdx > 0) {
+      historyIdx -= 1;
+      replaceLine(history[historyIdx]);
+    }
+    return;
+  }
+  if (data === "\u001b[B") {
+    if (historyIdx < history.length - 1) {
+      historyIdx += 1;
+      replaceLine(history[historyIdx]);
+    } else {
+      historyIdx = history.length;
+      replaceLine("");
+    }
+    return;
+  }
   lineBuffer += data;
   term.write(data);
+});
+
+document.querySelectorAll<HTMLButtonElement>(".quick-cmd").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const cmd = btn.dataset.cmd;
+    if (cmd) runCommand(cmd);
+  });
 });
 
 const btnReset = document.querySelector<HTMLButtonElement>("#btn-reset")!;
@@ -128,17 +225,23 @@ fileImport.addEventListener("change", async () => {
   const file = fileImport.files?.[0];
   if (!file) return;
   try {
-    const parsed = JSON.parse(await file.text()) as OsSnapshot;
-    if (!parsed || parsed.version !== 1) {
-      term.write("\r\n[error] invalid snapshot JSON (version must be 1)");
-      writePrompt();
-      return;
-    }
-    worker.postMessage({ type: "import-snapshot", snapshot: parsed });
+    await importSnapshotFile(file);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    term.write(`\r\n[error] import failed: ${message}`);
-    writePrompt();
+    term.write(`\r\n[error] import failed: ${message}\r\n${promptText()}`);
+  }
+});
+
+terminalEl.addEventListener("dragover", (e) => e.preventDefault());
+terminalEl.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  const file = e.dataTransfer?.files?.[0];
+  if (!file) return;
+  try {
+    await importSnapshotFile(file);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    term.write(`\r\n[error] drop import failed: ${message}\r\n${promptText()}`);
   }
 });
 
