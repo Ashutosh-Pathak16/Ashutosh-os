@@ -71,6 +71,53 @@ function execInKernel(cmd: string): { output: string; code: number } {
   }
 }
 
+function execVfsCommand(trimmed: string): { output: string; code: number } | null {
+  if (trimmed === "ls") {
+    const names = Object.keys(files).sort();
+    if (names.length === 0) {
+      return { output: "(empty)\n", code: 0 };
+    }
+    return { output: `${names.join("\n")}\n`, code: 0 };
+  }
+
+  if (trimmed.startsWith("cat ")) {
+    const name = trimmed.slice(4).trim();
+    if (!name) {
+      return { output: "usage: cat <filename>\n", code: 2 };
+    }
+    if (!(name in files)) {
+      return { output: `cat: ${name}: No such file\n`, code: 1 };
+    }
+    return { output: `${files[name]}\n`, code: 0 };
+  }
+
+  if (trimmed.startsWith("write ")) {
+    const rest = trimmed.slice(6).trimStart();
+    const spaceIdx = rest.indexOf(" ");
+    if (spaceIdx <= 0) {
+      return { output: "usage: write <filename> <text>\n", code: 2 };
+    }
+    const name = rest.slice(0, spaceIdx).trim();
+    const content = rest.slice(spaceIdx + 1);
+    files[name] = content;
+    return { output: `wrote ${content.length} bytes to ${name}\n`, code: 0 };
+  }
+
+  if (trimmed.startsWith("rm ")) {
+    const name = trimmed.slice(3).trim();
+    if (!name) {
+      return { output: "usage: rm <filename>\n", code: 2 };
+    }
+    if (!(name in files)) {
+      return { output: `rm: ${name}: No such file\n`, code: 1 };
+    }
+    delete files[name];
+    return { output: `removed ${name}\n`, code: 0 };
+  }
+
+  return null;
+}
+
 async function initKernel(wasmUrl: string, restoreSaved = true): Promise<string> {
   currentWasmUrl = wasmUrl;
   const response = await fetch(wasmUrl);
@@ -91,9 +138,11 @@ async function initKernel(wasmUrl: string, restoreSaved = true): Promise<string>
       files = { ...saved.files };
       arenaOffset = saved.arenaOffset;
       for (const cmd of history) {
-        execInKernel(cmd);
+        if (!execVfsCommand(cmd)) {
+          execInKernel(cmd);
+        }
       }
-      bootLog += `[OK] restored snapshot (${saved.savedAt})\n`;
+      bootLog += `[OK] restored snapshot (${saved.savedAt}, ${Object.keys(files).length} files)\n`;
     }
   } else {
     history = [];
@@ -116,13 +165,33 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (msg.type === "exec") {
       const trimmed = msg.cmd.trim();
-      if (trimmed) {
-        history.push(trimmed);
-        arenaOffset += trimmed.length;
+      let result: { output: string; code: number };
+
+      if (!trimmed) {
+        result = { output: "", code: 0 };
+      } else if (trimmed === "help") {
+        const kernelRes = execInKernel(trimmed);
+        result = {
+          output: `${kernelRes.output.trimEnd()}\nvfs: ls, cat <file>, write <file> <text>, rm <file>\n`,
+          code: 0,
+        };
+      } else {
+        const vfsRes = execVfsCommand(trimmed);
+        if (vfsRes) {
+          result = vfsRes;
+          if (result.code === 0) {
+            history.push(trimmed);
+            arenaOffset += trimmed.length;
+          }
+        } else {
+          result = execInKernel(trimmed);
+          history.push(trimmed);
+          arenaOffset += trimmed.length;
+        }
       }
-      const { output, code } = execInKernel(trimmed);
+
       await saveSnapshot(makeSnapshot());
-      const res: WorkerResponse = { type: "output", output, code };
+      const res: WorkerResponse = { type: "output", output: result.output, code: result.code };
       self.postMessage(res);
       return;
     }
@@ -152,7 +221,9 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       files = msg.snapshot.files && typeof msg.snapshot.files === "object" ? { ...msg.snapshot.files } : {};
       arenaOffset = typeof msg.snapshot.arenaOffset === "number" ? msg.snapshot.arenaOffset : 0;
       for (const cmd of history) {
-        execInKernel(cmd);
+        if (!execVfsCommand(cmd)) {
+          execInKernel(cmd);
+        }
       }
       const saved: OsSnapshot = {
         version: 1,
@@ -162,9 +233,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         files: { ...files },
       };
       await saveSnapshot(saved);
-      const res: WorkerResponse = { type: "snapshot-imported", snapshot: saved };
       self.postMessage({ type: "ready", output: `${output}[OK] imported snapshot\n`, snapshot: saved });
-      self.postMessage(res);
+      self.postMessage({ type: "snapshot-imported", snapshot: saved });
       return;
     }
 
@@ -172,9 +242,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       await clearSnapshot();
       const output = await initKernel(currentWasmUrl, false);
       const fresh = makeSnapshot();
-      const res: WorkerResponse = { type: "snapshot-cleared", snapshot: fresh };
       self.postMessage({ type: "ready", output, snapshot: fresh });
-      self.postMessage(res);
+      self.postMessage({ type: "snapshot-cleared", snapshot: fresh });
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
