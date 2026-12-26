@@ -1,4 +1,4 @@
-﻿import { Terminal } from "@xterm/xterm";
+import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import type { OsSnapshot } from "./idb";
 import type { WorkerResponse } from "./worker";
@@ -37,7 +37,8 @@ app.innerHTML = `
     <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid #30363d;background:#161b22;">
       <button id="btn-reset" type="button">Reset FS</button>
       <button id="btn-export" type="button">Export Snapshot</button>
-      <button id="btn-import" type="button">Import Snapshot</button>`r`n      <button id="btn-paste" type="button">Paste</button>
+      <button id="btn-import" type="button">Import Snapshot</button>
+      <button id="btn-paste" type="button">Paste</button>
       <input id="file-import" type="file" accept="application/json" style="display:none;" />
       <span style="color:#8b949e;">|</span>
       <button class="quick-cmd" data-cmd="help" type="button">help</button>
