@@ -10,12 +10,38 @@ export interface OsSnapshot {
   arenaOffset: number;
   history: string[];
   files: Record<string, string>;
+  cwd?: string;
+  dirs?: string[];
   checksum?: string;
 }
 
 export interface LoadSnapshotResult {
   snapshot: OsSnapshot | null;
   warning?: string;
+}
+
+function normalizeCwd(cwd?: string): string {
+  if (!cwd || typeof cwd !== "string" || !cwd.startsWith("/")) return "/";
+  const parts: string[] = [];
+  for (const seg of cwd.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      parts.pop();
+    } else {
+      parts.push(seg);
+    }
+  }
+  return "/" + parts.join("/");
+}
+
+function normalizeDirs(dirs?: string[]): string[] {
+  const set = new Set<string>(["/"]);
+  if (Array.isArray(dirs)) {
+    for (const d of dirs) {
+      if (typeof d === "string") set.add(normalizeCwd(d));
+    }
+  }
+  return Array.from(set).sort();
 }
 
 function computeChecksum(snap: Omit<OsSnapshot, "checksum">): string {
@@ -25,6 +51,8 @@ function computeChecksum(snap: Omit<OsSnapshot, "checksum">): string {
     arenaOffset: snap.arenaOffset,
     history: snap.history,
     files: snap.files,
+    cwd: normalizeCwd(snap.cwd),
+    dirs: normalizeDirs(snap.dirs),
   });
   let hash = 0x811c9dc5;
   for (let i = 0; i < payload.length; i += 1) {
@@ -36,7 +64,13 @@ function computeChecksum(snap: Omit<OsSnapshot, "checksum">): string {
 
 export function attachChecksum(snap: OsSnapshot): OsSnapshot {
   const { checksum: _ignored, ...base } = snap;
-  return { ...base, version: 1, checksum: computeChecksum(base) };
+  const normalized: OsSnapshot = {
+    ...base,
+    version: 1,
+    cwd: normalizeCwd(base.cwd),
+    dirs: normalizeDirs(base.dirs),
+  };
+  return { ...normalized, checksum: computeChecksum(normalized) };
 }
 
 export function verifySnapshot(raw: unknown): { ok: true; snapshot: OsSnapshot } | { ok: false; reason: string } {
@@ -58,9 +92,14 @@ export function verifySnapshot(raw: unknown): { ok: true; snapshot: OsSnapshot }
       return { ok: false, reason: "files entries must be string-to-string" };
     }
   }
-  const arenaOffset = typeof candidate.arenaOffset === "number" && Number.isFinite(candidate.arenaOffset)
-    ? candidate.arenaOffset
-    : 0;
+  if (candidate.dirs !== undefined && (!Array.isArray(candidate.dirs) || !candidate.dirs.every((d) => typeof d === "string"))) {
+    return { ok: false, reason: "dirs must be a string array" };
+  }
+
+  const arenaOffset =
+    typeof candidate.arenaOffset === "number" && Number.isFinite(candidate.arenaOffset)
+      ? candidate.arenaOffset
+      : 0;
   const savedAt = typeof candidate.savedAt === "string" ? candidate.savedAt : new Date(0).toISOString();
 
   const normalized: OsSnapshot = {
@@ -69,6 +108,8 @@ export function verifySnapshot(raw: unknown): { ok: true; snapshot: OsSnapshot }
     arenaOffset,
     history: [...candidate.history],
     files: { ...candidate.files },
+    cwd: normalizeCwd(candidate.cwd),
+    dirs: normalizeDirs(candidate.dirs),
     checksum: candidate.checksum,
   };
 

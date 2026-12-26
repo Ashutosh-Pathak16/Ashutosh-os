@@ -13,10 +13,16 @@ const COMMANDS = [
   "sysinfo",
   "echo",
   "ps",
+  "pwd",
+  "cd",
+  "mkdir",
+  "touch",
   "ls",
   "ls -l",
   "cat",
   "write",
+  "cp",
+  "mv",
   "rm",
   "history",
   "clear",
@@ -32,9 +38,9 @@ app.innerHTML = `
       <input id="file-import" type="file" accept="application/json" style="display:none;" />
       <span style="color:#8b949e;">|</span>
       <button class="quick-cmd" data-cmd="help" type="button">help</button>
+      <button class="quick-cmd" data-cmd="pwd" type="button">pwd</button>
       <button class="quick-cmd" data-cmd="ls -l" type="button">ls -l</button>
       <button class="quick-cmd" data-cmd="ps" type="button">ps</button>
-      <button class="quick-cmd" data-cmd="sysinfo" type="button">sysinfo</button>
       <span id="status-pill" style="margin-left:auto;font-size:12px;color:#8b949e;">booting...</span>
     </div>
     <div id="terminal" style="flex:1;padding:8px;"></div>
@@ -57,21 +63,23 @@ const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "modu
 let lineBuffer = "";
 let history: string[] = [];
 let historyIdx = -1;
-let knownFiles: string[] = [];
+let knownPaths: string[] = [];
+let cwd = "/";
 let cmdCount = 0;
 
 function promptText(): string {
-  return `[ashutosh@os:${cmdCount}]$ `;
+  return `[ashutosh@os:${cwd}:${cmdCount}]$ `;
 }
 
 function updateStatus(snap: OsSnapshot, label?: string): void {
   history = [...snap.history];
   historyIdx = history.length;
-  knownFiles = Object.keys(snap.files).sort();
+  cwd = snap.cwd ?? "/";
+  knownPaths = Array.from(new Set([...(snap.dirs ?? ["/"]), ...Object.keys(snap.files)])).sort();
   cmdCount = history.length;
-  const filesCount = knownFiles.length;
+  const filesCount = Object.keys(snap.files).length;
   const time = new Date(snap.savedAt).toLocaleTimeString();
-  statusPill.textContent = `${label ? `${label} · ` : ""}files: ${filesCount} · cmds: ${cmdCount} · saved ${time}`;
+  statusPill.textContent = `${label ? `${label} · ` : ""}cwd ${cwd} · files ${filesCount} · cmds ${cmdCount} · ${time}`;
 }
 
 function replaceLine(next: string): void {
@@ -100,11 +108,7 @@ function downloadSnapshot(snapshot: OsSnapshot): void {
 }
 
 async function importSnapshotFile(file: File): Promise<void> {
-  const parsed = JSON.parse(await file.text()) as OsSnapshot;
-  if (!parsed || parsed.version !== 1) {
-    term.write(`\r\n[error] invalid snapshot JSON (version must be 1)\r\n${promptText()}`);
-    return;
-  }
+  const parsed = JSON.parse(await file.text()) as unknown;
   worker.postMessage({ type: "import-snapshot", snapshot: parsed });
 }
 
@@ -113,6 +117,7 @@ worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
   if (msg.type === "ready") {
     updateStatus(msg.snapshot, "ready");
     term.clear();
+    if (msg.warning) term.write(`[WARN] ${msg.warning}\r\n`);
     term.write(msg.output);
     term.write(promptText());
     return;
@@ -167,9 +172,9 @@ term.onData((data) => {
     if (parts.length === 1) {
       const matches = COMMANDS.filter((c) => c.startsWith(parts[0]));
       if (matches.length === 1) replaceLine(matches[0]);
-    } else if (parts[0] === "cat" || parts[0] === "rm") {
+    } else if (["cat", "rm", "cd", "cp", "mv", "ls", "touch"].includes(parts[0])) {
       const prefix = parts.slice(1).join(" ");
-      const matches = knownFiles.filter((f) => f.startsWith(prefix));
+      const matches = knownPaths.filter((p) => p.startsWith(prefix));
       if (matches.length === 1) replaceLine(`${parts[0]} ${matches[0]}`);
     }
     return;

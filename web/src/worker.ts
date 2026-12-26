@@ -37,7 +37,86 @@ let exportsObj: KernelExports | null = null;
 let currentWasmUrl = "./ashutosh_kernel.wasm";
 let history: string[] = [];
 let files: Record<string, string> = {};
+let dirs: Set<string> = new Set(["/"]);
+let cwd = "/";
 let arenaOffset = 0;
+
+function resolvePath(input: string): string {
+  const base = input.startsWith("/") ? "/" : cwd;
+  const segments = [...base.split("/"), ...input.split("/")];
+  const stack: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  return "/" + stack.join("/");
+}
+
+function parentDir(path: string): string {
+  if (path === "/") return "/";
+  const idx = path.lastIndexOf("/");
+  return idx <= 0 ? "/" : path.slice(0, idx);
+}
+
+function ensureParentDirs(path: string): void {
+  const parent = parentDir(path);
+  const parts = parent.split("/").filter(Boolean);
+  let cur = "";
+  dirs.add("/");
+  for (const p of parts) {
+    cur += "/" + p;
+    dirs.add(cur);
+  }
+}
+
+function parseArgv(input: string): { argv: string[]; error?: string } {
+  const argv: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  let escaping = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (escaping) {
+      cur += ch;
+      escaping = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaping = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur.length > 0) {
+        argv.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+
+  if (escaping) return { argv: [], error: "trailing escape character" };
+  if (quote) return { argv: [], error: `unterminated ${quote} quote` };
+  if (cur.length > 0) argv.push(cur);
+  return { argv };
+}
 
 function makeSnapshot(): OsSnapshot {
   return attachChecksum({
@@ -46,6 +125,8 @@ function makeSnapshot(): OsSnapshot {
     arenaOffset,
     history: [...history],
     files: { ...files },
+    cwd,
+    dirs: Array.from(dirs).sort(),
   });
 }
 
@@ -78,49 +159,238 @@ function execInKernel(cmd: string): { output: string; code: number } {
   }
 }
 
-function execVfsCommand(trimmed: string): { output: string; code: number } | null {
-  if (trimmed === "ls" || trimmed === "ls -l") {
-    const names = Object.keys(files).sort();
-    if (names.length === 0) return { output: "(empty)\n", code: 0 };
-    if (trimmed === "ls -l") {
-      const lines = names.map((n) => `${String(files[n].length).padStart(6, " ")}  ${n}`);
+function execVfsCommand(argv: string[], rawTrimmed: string): { output: string; code: number } | null {
+  const cmd = argv[0];
+
+  if (cmd === "pwd") {
+    return { output: `${cwd}\n`, code: 0 };
+  }
+
+  if (cmd === "cd") {
+    const target = resolvePath(argv[1] ?? "/");
+    if (!dirs.has(target)) {
+      return { output: `cd: ${target}: No such directory\n`, code: 1 };
+    }
+    cwd = target;
+    return { output: "", code: 0 };
+  }
+
+  if (cmd === "mkdir") {
+    const recursive = argv.includes("-p");
+    const targets = argv.filter((a, i) => i > 0 && a !== "-p");
+    if (targets.length === 0) return { output: "usage: mkdir [-p] <dir>\n", code: 2 };
+    for (const rawTarget of targets) {
+      const target = resolvePath(rawTarget);
+      if (files[target] !== undefined) {
+        return { output: `mkdir: ${target}: File exists\n`, code: 1 };
+      }
+      const parent = parentDir(target);
+      if (!recursive && !dirs.has(parent)) {
+        return { output: `mkdir: ${target}: No such parent directory (use -p)\n`, code: 1 };
+      }
+      if (recursive) {
+        ensureParentDirs(`${target}/x`);
+      }
+      dirs.add(target);
+    }
+    return { output: "", code: 0 };
+  }
+
+  if (cmd === "touch") {
+    const targetArg = argv[1];
+    if (!targetArg) return { output: "usage: touch <path>\n", code: 2 };
+    const target = resolvePath(targetArg);
+    if (dirs.has(target)) return { output: `touch: ${target}: Is a directory\n`, code: 1 };
+    if (!dirs.has(parentDir(target))) {
+      return { output: `touch: ${target}: No such parent directory\n`, code: 1 };
+    }
+    if (!(target in files)) files[target] = "";
+    return { output: "", code: 0 };
+  }
+
+  if (cmd === "ls") {
+    const longFmt = argv.includes("-l");
+    const pathArg = argv.find((a, i) => i > 0 && !a.startsWith("-"));
+    const target = resolvePath(pathArg ?? cwd);
+
+    if (target in files) {
+      const line = longFmt ? `${String(files[target].length).padStart(6, " ")}  ${target}` : target;
+      return { output: `${line}\n`, code: 0 };
+    }
+    if (!dirs.has(target)) {
+      return { output: `ls: ${target}: No such file or directory\n`, code: 1 };
+    }
+
+    const prefix = target === "/" ? "/" : `${target}/`;
+    const entries: { name: string; isDir: boolean; size: number }[] = [];
+
+    for (const d of dirs) {
+      if (d === target || !d.startsWith(prefix)) continue;
+      const rest = d.slice(prefix.length);
+      if (rest && !rest.includes("/")) {
+        entries.push({ name: `${rest}/`, isDir: true, size: 0 });
+      }
+    }
+    for (const [f, content] of Object.entries(files)) {
+      if (!f.startsWith(prefix)) continue;
+      const rest = f.slice(prefix.length);
+      if (rest && !rest.includes("/")) {
+        entries.push({ name: rest, isDir: false, size: content.length });
+      }
+    }
+
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    if (entries.length === 0) return { output: "(empty)\n", code: 0 };
+    if (longFmt) {
+      const lines = entries.map(
+        (e) => `${e.isDir ? "d" : "-"} ${String(e.size).padStart(6, " ")}  ${e.name}`
+      );
       return { output: `${lines.join("\n")}\n`, code: 0 };
     }
-    return { output: `${names.join("  ")}\n`, code: 0 };
+    return { output: `${entries.map((e) => e.name).join("  ")}\n`, code: 0 };
   }
 
-  if (trimmed.startsWith("cat ")) {
-    const name = trimmed.slice(4).trim();
-    if (!name) return { output: "usage: cat <filename>\n", code: 2 };
-    if (!(name in files)) return { output: `cat: ${name}: No such file\n`, code: 1 };
-    return { output: `${files[name]}\n`, code: 0 };
+  if (cmd === "cat") {
+    const targetArg = argv[1];
+    if (!targetArg) return { output: "usage: cat <path>\n", code: 2 };
+    const target = resolvePath(targetArg);
+    if (dirs.has(target)) return { output: `cat: ${target}: Is a directory\n`, code: 1 };
+    if (!(target in files)) return { output: `cat: ${target}: No such file\n`, code: 1 };
+    return { output: `${files[target]}\n`, code: 0 };
   }
 
-  if (trimmed.startsWith("write ")) {
-    const rest = trimmed.slice(6).trimStart();
-    const spaceIdx = rest.indexOf(" ");
-    if (spaceIdx <= 0) return { output: "usage: write <filename> <text>\n", code: 2 };
-    const name = rest.slice(0, spaceIdx).trim();
-    const content = rest.slice(spaceIdx + 1);
-    files[name] = content;
-    return { output: `wrote ${content.length} bytes -> ${name}\n`, code: 0 };
+  if (cmd === "write") {
+    const targetArg = argv[1];
+    if (!targetArg || argv.length < 3) return { output: "usage: write <path> <text>\n", code: 2 };
+    const target = resolvePath(targetArg);
+    if (dirs.has(target)) return { output: `write: ${target}: Is a directory\n`, code: 1 };
+    if (!dirs.has(parentDir(target))) {
+      return { output: `write: ${target}: No such parent directory\n`, code: 1 };
+    }
+    const content = argv.slice(2).join(" ");
+    files[target] = content;
+    return { output: `wrote ${content.length} bytes -> ${target}\n`, code: 0 };
   }
 
-  if (trimmed.startsWith("rm ")) {
-    const name = trimmed.slice(3).trim();
-    if (!name) return { output: "usage: rm <filename>\n", code: 2 };
-    if (!(name in files)) return { output: `rm: ${name}: No such file\n`, code: 1 };
-    delete files[name];
-    return { output: `removed ${name}\n`, code: 0 };
+  if (cmd === "rm") {
+    const recursive = argv.includes("-r") || argv.includes("-rf");
+    const targetArg = argv.find((a, i) => i > 0 && !a.startsWith("-"));
+    if (!targetArg) return { output: "usage: rm [-r] <path>\n", code: 2 };
+    const target = resolvePath(targetArg);
+
+    if (target in files) {
+      delete files[target];
+      return { output: `removed ${target}\n`, code: 0 };
+    }
+    if (dirs.has(target)) {
+      if (target === "/") return { output: "rm: /: cannot remove root\n", code: 1 };
+      const prefix = `${target}/`;
+      const hasChildren =
+        Object.keys(files).some((f) => f.startsWith(prefix)) ||
+        Array.from(dirs).some((d) => d.startsWith(prefix));
+      if (hasChildren && !recursive) {
+        return { output: `rm: ${target}: Directory not empty (use -r)\n`, code: 1 };
+      }
+      for (const f of Object.keys(files)) {
+        if (f.startsWith(prefix)) delete files[f];
+      }
+      for (const d of Array.from(dirs)) {
+        if (d === target || d.startsWith(prefix)) dirs.delete(d);
+      }
+      if (cwd === target || cwd.startsWith(prefix)) cwd = "/";
+      return { output: `removed ${target}\n`, code: 0 };
+    }
+    return { output: `rm: ${target}: No such file or directory\n`, code: 1 };
   }
 
-  if (trimmed === "history") {
+  if (cmd === "cp") {
+    if (argv.length < 3) return { output: "usage: cp <src> <dst>\n", code: 2 };
+    const src = resolvePath(argv[1]);
+    let dst = resolvePath(argv[2]);
+    if (!(src in files)) return { output: `cp: ${src}: No such file\n`, code: 1 };
+    if (dirs.has(dst)) {
+      const base = src.slice(src.lastIndexOf("/") + 1);
+      dst = dst === "/" ? `/${base}` : `${dst}/${base}`;
+    }
+    if (!dirs.has(parentDir(dst))) {
+      return { output: `cp: ${dst}: No such parent directory\n`, code: 1 };
+    }
+    files[dst] = files[src];
+    return { output: "", code: 0 };
+  }
+
+  if (cmd === "mv") {
+    if (argv.length < 3) return { output: "usage: mv <src> <dst>\n", code: 2 };
+    const src = resolvePath(argv[1]);
+    let dst = resolvePath(argv[2]);
+    if (src in files) {
+      if (dirs.has(dst)) {
+        const base = src.slice(src.lastIndexOf("/") + 1);
+        dst = dst === "/" ? `/${base}` : `${dst}/${base}`;
+      }
+      if (!dirs.has(parentDir(dst))) {
+        return { output: `mv: ${dst}: No such parent directory\n`, code: 1 };
+      }
+      files[dst] = files[src];
+      delete files[src];
+      return { output: "", code: 0 };
+    }
+    if (dirs.has(src)) {
+      if (src === "/") return { output: "mv: /: cannot move root\n", code: 1 };
+      if (dirs.has(dst)) {
+        const base = src.slice(src.lastIndexOf("/") + 1);
+        dst = dst === "/" ? `/${base}` : `${dst}/${base}`;
+      }
+      const prefix = `${src}/`;
+      const dstPrefix = `${dst}/`;
+      dirs.delete(src);
+      dirs.add(dst);
+      for (const d of Array.from(dirs)) {
+        if (d.startsWith(prefix)) {
+          dirs.delete(d);
+          dirs.add(dstPrefix + d.slice(prefix.length));
+        }
+      }
+      for (const f of Object.keys(files)) {
+        if (f.startsWith(prefix)) {
+          files[dstPrefix + f.slice(prefix.length)] = files[f];
+          delete files[f];
+        }
+      }
+      if (cwd === src) cwd = dst;
+      else if (cwd.startsWith(prefix)) cwd = dstPrefix + cwd.slice(prefix.length);
+      return { output: "", code: 0 };
+    }
+    return { output: `mv: ${src}: No such file or directory\n`, code: 1 };
+  }
+
+  if (cmd === "history") {
     if (history.length === 0) return { output: "(no history)\n", code: 0 };
-    const lines = history.map((cmd, idx) => `${String(idx + 1).padStart(3, " ")}  ${cmd}`);
+    const lines = history.map((h, idx) => `${String(idx + 1).padStart(3, " ")}  ${h}`);
     return { output: `${lines.join("\n")}\n`, code: 0 };
   }
 
+  if (rawTrimmed === "help") {
+    const kernelRes = execInKernel(rawTrimmed);
+    return {
+      output:
+        `${kernelRes.output.trimEnd()}\n` +
+        `vfs:     pwd, cd <dir>, mkdir [-p] <dir>, touch <file>, ls [-l] [path]\n` +
+        `         cat <file>, write <file> <text>, cp <src> <dst>, mv <src> <dst>, rm [-r] <path>\n` +
+        `shell:   history, clear (quotes supported, Up/Down history, Tab autocomplete)\n`,
+      code: 0,
+    };
+  }
+
   return null;
+}
+
+function applySnapshotState(snap: OsSnapshot): void {
+  history = [...snap.history];
+  files = { ...snap.files };
+  cwd = snap.cwd && snap.cwd.startsWith("/") ? snap.cwd : "/";
+  dirs = new Set<string>(["/", ...(snap.dirs ?? [])]);
+  arenaOffset = snap.arenaOffset;
 }
 
 async function initKernel(wasmUrl: string, restoreSaved = true): Promise<{ output: string; warning?: string }> {
@@ -141,19 +411,21 @@ async function initKernel(wasmUrl: string, restoreSaved = true): Promise<{ outpu
     const loaded = await loadSnapshot();
     warning = loaded.warning;
     if (loaded.snapshot) {
-      history = [...loaded.snapshot.history];
-      files = { ...loaded.snapshot.files };
-      arenaOffset = loaded.snapshot.arenaOffset;
-      bootLog += `[OK] restored verified snapshot (${Object.keys(files).length} files, ${history.length} cmds)\n`;
+      applySnapshotState(loaded.snapshot);
+      bootLog += `[OK] restored verified snapshot (${Object.keys(files).length} files, ${dirs.size} dirs, cwd=${cwd})\n`;
     } else if (warning) {
       history = [];
       files = {};
+      dirs = new Set(["/"]);
+      cwd = "/";
       arenaOffset = 0;
       bootLog += `[WARN] ${warning}\n`;
     }
   } else {
     history = [];
     files = {};
+    dirs = new Set(["/"]);
+    cwd = "/";
     arenaOffset = 0;
   }
 
@@ -180,34 +452,28 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       } else if (trimmed === "clear") {
         clearScreen = true;
         result = { output: "", code: 0 };
-      } else if (trimmed === "help") {
-        const kernelRes = execInKernel(trimmed);
-        result = {
-          output:
-            `${kernelRes.output.trimEnd()}\n` +
-            `vfs:     ls, ls -l, cat <file>, write <file> <text>, rm <file>\n` +
-            `shell:   history, clear (Up/Down history, Tab autocomplete)\n`,
-          code: 0,
-        };
       } else {
-        const vfsRes = execVfsCommand(trimmed);
-        if (vfsRes) {
-          result = vfsRes;
-          if (result.code === 0 && trimmed !== "history") {
+        const parsed = parseArgv(trimmed);
+        if (parsed.error) {
+          result = { output: `parse error: ${parsed.error}\n`, code: 2 };
+        } else {
+          const vfsRes = execVfsCommand(parsed.argv, trimmed);
+          if (vfsRes) {
+            result = vfsRes;
+            if (result.code === 0 && parsed.argv[0] !== "history" && trimmed !== "help") {
+              history.push(trimmed);
+              arenaOffset += trimmed.length;
+            }
+          } else {
+            result = execInKernel(trimmed);
             history.push(trimmed);
             arenaOffset += trimmed.length;
           }
-        } else {
-          result = execInKernel(trimmed);
-          history.push(trimmed);
-          arenaOffset += trimmed.length;
         }
       }
 
-      const snap =
-        trimmed && trimmed !== "clear" && trimmed !== "history"
-          ? await saveSnapshot(makeSnapshot())
-          : makeSnapshot();
+      const shouldSave = trimmed && trimmed !== "clear" && !trimmed.startsWith("history") && trimmed !== "help";
+      const snap = shouldSave ? await saveSnapshot(makeSnapshot()) : makeSnapshot();
 
       self.postMessage({
         type: "output",
@@ -239,13 +505,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         throw new Error(`Snapshot rejected (live state unchanged): ${checked.reason}`);
       }
       const { output } = await initKernel(currentWasmUrl, false);
-      history = [...checked.snapshot.history];
-      files = { ...checked.snapshot.files };
-      arenaOffset = checked.snapshot.arenaOffset;
+      applySnapshotState(checked.snapshot);
       const saved = await saveSnapshot(makeSnapshot());
       self.postMessage({
         type: "ready",
-        output: `${output}[OK] imported verified snapshot (${Object.keys(files).length} files)\n`,
+        output: `${output}[OK] imported verified snapshot (${Object.keys(files).length} files, cwd=${cwd})\n`,
         snapshot: saved,
       } satisfies WorkerResponse);
       self.postMessage({ type: "snapshot-imported", snapshot: saved } satisfies WorkerResponse);
