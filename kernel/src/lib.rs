@@ -1,4 +1,4 @@
-﻿#![no_std]
+#![no_std]
 
 use core::slice;
 
@@ -6,6 +6,12 @@ use core::slice;
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    loop {}
 }
 
 const ARENA_CAP: usize = 64 * 1024;
@@ -276,14 +282,14 @@ static mut KERNEL: KernelState = KernelState::new();
 #[no_mangle]
 pub extern "C" fn os_init() -> i32 {
     unsafe {
-        KERNEL.init();
+        (&raw mut KERNEL).as_mut().unwrap().init();
     }
     0
 }
 
 #[no_mangle]
 pub extern "C" fn os_alloc(len: usize) -> usize {
-    unsafe { KERNEL.alloc(len) }
+    unsafe { (&raw mut KERNEL).as_mut().unwrap().alloc(len) }
 }
 
 #[no_mangle]
@@ -297,18 +303,18 @@ pub extern "C" fn os_exec(cmd_ptr: usize, cmd_len: usize) -> i32 {
         } else {
             slice::from_raw_parts(cmd_ptr as *const u8, cmd_len)
         };
-        KERNEL.exec(bytes)
+        (&raw mut KERNEL).as_mut().unwrap().exec(bytes)
     }
 }
 
 #[no_mangle]
 pub extern "C" fn os_out_ptr() -> usize {
-    unsafe { KERNEL.out_buf.as_ptr() as usize }
+    unsafe { (&raw const (*(&raw const KERNEL)).out_buf).cast::<u8>() as usize }
 }
 
 #[no_mangle]
 pub extern "C" fn os_out_len() -> usize {
-    unsafe { KERNEL.out_len }
+    unsafe { (*(&raw const KERNEL)).out_len }
 }
 
 #[cfg(test)]
